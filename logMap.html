@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <title>Bifurcação Mixolídia (Lookahead Engine)</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-annotation"></script>
+  <style>
+    body { font-family: sans-serif; background: #f4f4f9; padding: 20px; }
+    .container { max-width: 1000px; margin: 0 auto; background: white; padding: 20px; border-radius: 8px; box-shadow: 0 4px 15px rgba(0,0,0,0.1); }
+    h2 { margin-top: 0; color: #333; }
+    canvas { max-height: 500px; width: 100%; }
+    .controls { margin-bottom: 15px; display: flex; gap: 15px; align-items: center; background: #eee; padding: 10px; border-radius: 5px;}
+    button { padding: 10px 25px; cursor: pointer; background: #28a745; color: white; border: none; border-radius: 4px; font-size: 16px; font-weight: bold; transition: background 0.2s;}
+    button:hover { background: #218838; }
+    button:disabled { background: #ccc; cursor: not-allowed; }
+    #status { font-family: monospace; color: #555; font-size: 14px; }
+  </style>
+</head>
+<body>
+
+<div class="container">
+  <h2>Diagrama de Bifurcação: Mixolídia (Streaming de Áudio)</h2>
+  <div class="controls">
+    <button id="playBtn">▶️ Tocar Varredura</button>
+    <div id="status">Status: Aguardando...</div>
+  </div>
+  <canvas id="bifChart"></canvas>
+</div>
+
+<script>
+  // --- 1. CONFIGURAÇÃO MUSICAL & DADOS ---
+  const ROOT_FREQ = 110; 
+  const SCALE_INTERVALS = [0, 2, 4, 5, 7, 9, 10]; // Mixolídia
+  const OCTAVES = 5; 
+  const TOTAL_NOTES = SCALE_INTERVALS.length * OCTAVES;
+  
+  const frequencyTable = [];
+  for (let oct = 0; oct < OCTAVES; oct++) {
+    for (let interval of SCALE_INTERVALS) {
+      frequencyTable.push(ROOT_FREQ * Math.pow(2, oct + interval / 12));
+    }
+  }
+
+  // --- 2. GERAÇÃO DOS DADOS (Matemática Pura) ---
+  const R_MIN = 2.5;
+  const R_MAX = 4.0;
+  const R_STEP = 0.003; // Alta resolução
+  
+  const bifurcationData = []; 
+  const plotData = []; 
+
+  console.log("Calculando bifurcação...");
+  for (let r = R_MIN; r <= R_MAX; r += R_STEP) {
+    let x = 0.5;
+    // Aquecimento
+    for (let i = 0; i < 200; i++) x = r * x * (1 - x);
+    
+    const uniqueNotes = new Set();
+    // Coleta
+    for (let i = 0; i < 50; i++) {
+      x = r * x * (1 - x);
+      let noteIndex = Math.floor(x * TOTAL_NOTES);
+      if (noteIndex >= TOTAL_NOTES) noteIndex = TOTAL_NOTES - 1;
+      uniqueNotes.add(frequencyTable[noteIndex]);
+    }
+    const notesArr = Array.from(uniqueNotes);
+    
+    // Armazenamos o "slice" de dados para o áudio tocar depois
+    bifurcationData.push({ r: r, notes: notesArr });
+    
+    // Dados para o gráfico (apenas visual)
+    notesArr.forEach(freq => plotData.push({ x: r, y: freq }));
+  }
+
+  // --- 3. CHART.JS CONFIG ---
+  const ctx = document.getElementById('bifChart').getContext('2d');
+  const chart = new Chart(ctx, {
+    type: 'scatter',
+    data: {
+      datasets: [{
+        label: 'Atratores',
+        data: plotData,
+        backgroundColor: 'rgba(0, 80, 200, 0.5)',
+        pointRadius: 1.2,
+        pointHoverRadius: 0
+      }]
+    },
+    options: {
+      responsive: true,
+      animation: false,
+      scales: {
+        x: { type: 'linear', min: 2.5, max: 4.0 },
+        y: { display: false, min: 0, max: Math.max(...frequencyTable) }
+      },
+      plugins: {
+        legend: { display: false },
+        annotation: {
+          annotations: {
+            playerLine: {
+              type: 'line', xMin: 2.5, xMax: 2.5,
+              borderColor: 'red', borderWidth: 2
+            }
+          }
+        }
+      }
+    }
+  });
+
+  document.getElementById('status').innerText = `Pronto. ${plotData.length} pontos gerados.`;
+
+  // --- 4. ENGINE DE ÁUDIO "LOOKAHEAD" ---
+  /* @type {AudioContext} */
+  let audioCtx = null;
+
+  /* @type {boolean} */
+  let isPlaying = false;
+
+  // IDs para controle de timers
+  let schedulerID = null;
+  let animationID = null;
+  
+  // Variáveis de controle de tempo
+  let nextNoteTime = 0.0;     // Quando o próximo "slice" deve tocar
+  let currentSliceIndex = 0;  // Qual fatia do gráfico estamos tocando
+  const scheduleAheadTime = 0.1; // Agendar 100ms à frente (muito leve para CPU)
+  const lookaheadDelay = 25;  // Verificar a cada 25ms
+
+  // Parâmetros de reprodução
+  const TOTAL_DURATION = 25; // Segundos totais
+  // Duração de cada "fatia" vertical do gráfico
+  const SECONDS_PER_SLICE = TOTAL_DURATION / bifurcationData.length; 
+
+  function nextSlice() {
+    // Avança o tempo para a próxima fatia
+    nextNoteTime += SECONDS_PER_SLICE;
+    currentSliceIndex++;
+  }
+
+  function scheduleNote(sliceIndex, time) {
+    // Se acabou o gráfico, não faz nada
+    if (sliceIndex >= bifurcationData.length) return;
+
+    const slice = bifurcationData[sliceIndex];
+    
+    // Controle de volume (Compressão manual)
+    // Se houver muitas notas, baixa o volume drasticamente
+    const count = slice.notes.length;
+    // Ex: 1 nota = vol 0.15 | 10 notas = vol 0.03 cada
+    const gainVal = 0.15 / Math.max(1, Math.sqrt(count)); 
+
+    slice.notes.forEach(freq => {
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      
+      osc.frequency.value = freq;
+      osc.type = 'sine';
+      
+      // Envelope curto e suave para evitar cliques
+      // Ataque
+      gain.gain.setValueAtTime(0, time);
+      gain.gain.linearRampToValueAtTime(gainVal, time + (SECONDS_PER_SLICE * 0.2));
+      // Sustain/Release
+      gain.gain.setValueAtTime(gainVal, time + SECONDS_PER_SLICE * 0.8);
+      gain.gain.linearRampToValueAtTime(0, time + SECONDS_PER_SLICE);
+
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      
+      osc.start(time);
+      osc.stop(time + SECONDS_PER_SLICE);
+    });
+  }
+
+  function scheduler() {
+    // Enquanto houver notas para tocar dentro da janela de antecipação...
+    // audioCtx.currentTime é o relógio mestre de hardware
+    while (nextNoteTime < audioCtx.currentTime + scheduleAheadTime && currentSliceIndex < bifurcationData.length) {
+      scheduleNote(currentSliceIndex, nextNoteTime);
+      nextSlice();
+    }
+    
+    // Se chegamos ao fim
+    if (currentSliceIndex >= bifurcationData.length) {
+      // Espera um pouco para garantir que o último som tocou antes de resetar a UI
+      if (audioCtx.currentTime > nextNoteTime + 0.5) {
+        stopPlayback();
+      }
+    }
+  }
+
+  function updateVisuals() {
+    if (!isPlaying) return;
+
+    // Sincronia: Calculamos onde a barra deve estar baseada no tempo do áudio
+    // e não no tempo do JS.
+    // O tempo inicial de referência é (nextNoteTime - (currentSliceIndex * step))
+    // Mas uma forma mais fácil é:
+    
+    // Porcentagem completada = Índice Atual / Total
+    // Mas para ser suave entre os índices, interpolamos:
+    
+    // Vamos calcular o 'r' baseado no índice que está sendo PROCESSADO, 
+    // mas corrigido pelo atraso do buffer.
+    // O jeito mais preciso para visualização suave:
+    
+    // O 'startTime' do áudio foi definido ao iniciar.
+    const elapsedTime = audioCtx.currentTime - startTimeGlobal;
+    const progress = Math.min(1, elapsedTime / TOTAL_DURATION);
+    const currentR = R_MIN + progress * (R_MAX - R_MIN);
+
+    chart.options.plugins.annotation.annotations.playerLine.xMin = currentR;
+    chart.options.plugins.annotation.annotations.playerLine.xMax = currentR;
+    
+    // update('none') é crucial para performance (não recalcula layout, apenas redesenha)
+    chart.update('none'); 
+
+    if (isPlaying) {
+      animationID = requestAnimationFrame(updateVisuals);
+    }
+  }
+
+  let startTimeGlobal = 0;
+
+  async function startPlayback() {
+    const btn = document.getElementById('playBtn');
+    
+    // Init Audio Context
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') await audioCtx.resume();
+
+    isPlaying = true;
+    currentSliceIndex = 0;
+    
+    // Pequeno atraso (0.1s) para o scheduler ter tempo de encher o buffer inicial
+    nextNoteTime = audioCtx.currentTime + 0.1; 
+    startTimeGlobal = nextNoteTime; // Marco zero para a animação visual
+
+    btn.disabled = true;
+    document.getElementById('status').innerText = "Status: Tocando (Sincronizado)";
+
+    // Inicia o motor de agendamento (Check a cada 25ms)
+    schedulerID = setInterval(scheduler, lookaheadDelay);
+    
+    // Inicia o motor visual
+    requestAnimationFrame(updateVisuals);
+  }
+
+  function stopPlayback() {
+    isPlaying = false;
+    clearInterval(schedulerID);
+    cancelAnimationFrame(animationID);
+    
+    const btn = document.getElementById('playBtn');
+    btn.disabled = false;
+    document.getElementById('status').innerText = "Status: Concluído";
+    
+    // Reseta barra para o final
+    chart.options.plugins.annotation.annotations.playerLine.xMin = R_MAX;
+    chart.options.plugins.annotation.annotations.playerLine.xMax = R_MAX;
+    chart.update();
+  }
+
+  document.getElementById('playBtn').addEventListener('click', () => {
+    if (isPlaying) return;
+    startPlayback();
+  });
+
+</script>
+</body>
+</html>
